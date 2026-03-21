@@ -10,8 +10,11 @@ class SkipConnection(nn.Module):
         super(SkipConnection, self).__init__()
         self.module = module
 
-    def forward(self, input):
-        return input + self.module(input)
+    def forward(self, input, edges=None):
+        if edges is not None:
+            return input + self.module(input, edges=edges)
+        else:
+            return input + self.module(input)
 
 
 class MultiHeadAttention(nn.Module):
@@ -52,7 +55,7 @@ class MultiHeadAttention(nn.Module):
             stdv = 1. / math.sqrt(param.size(-1))
             param.data.uniform_(-stdv, stdv)
 
-    def forward(self, q, h=None, mask=None):
+    def forward(self, q, h=None, mask=None, edges=None):
         """
 
         :param q: queries (batch_size, n_query, input_dim)
@@ -85,7 +88,10 @@ class MultiHeadAttention(nn.Module):
         V = torch.matmul(hflat, self.W_val).view(shp)
 
         # Calculate compatibility (n_heads, batch_size, n_query, graph_size)
-        compatibility = self.norm_factor * torch.matmul(Q, K.transpose(2, 3))
+        if edges is not None:
+            compatibility = self.norm_factor * torch.matmul(Q, K.transpose(2, 3)) + edges.unsqueeze(0).repeat(self.n_heads, 1, 1, 1)
+        else:
+            compatibility = self.norm_factor * torch.matmul(Q, K.transpose(2, 3))
 
         # Optionally apply mask to prevent attention
         if mask is not None:
@@ -160,24 +166,37 @@ class MultiHeadAttentionLayer(nn.Sequential):
             feed_forward_hidden=512,
             normalization='batch',
     ):
-        super(MultiHeadAttentionLayer, self).__init__(
-            SkipConnection(
-                MultiHeadAttention(
-                    n_heads,
-                    input_dim=embed_dim,
-                    embed_dim=embed_dim
-                )
-            ),
-            Normalization(embed_dim, normalization),
-            SkipConnection(
-                nn.Sequential(
-                    nn.Linear(embed_dim, feed_forward_hidden),
-                    nn.ReLU(),
-                    nn.Linear(feed_forward_hidden, embed_dim)
-                ) if feed_forward_hidden > 0 else nn.Linear(embed_dim, embed_dim)
-            ),
-            Normalization(embed_dim, normalization)
+        super(MultiHeadAttentionLayer, self).__init__()
+
+        self.attention_block =SkipConnection(
+            MultiHeadAttention(
+                n_heads,
+                input_dim=embed_dim,
+                embed_dim=embed_dim
+            )
         )
+
+        self.norm1 = Normalization(embed_dim, normalization)
+
+        self.feedforward = SkipConnection(
+            nn.Sequential(
+                nn.Linear(embed_dim, feed_forward_hidden),
+                nn.ReLU(),
+                nn.Linear(feed_forward_hidden, embed_dim)
+            ) if feed_forward_hidden > 0 else nn.Linear(embed_dim, embed_dim)
+        )
+
+        self.norm2 = Normalization(embed_dim, normalization)
+
+    def forward(self, input):
+        input, edges = input
+        attn_out = self.attention_block(input, edges=edges)
+        attn_out_norm = self.norm1(attn_out)
+
+        ff_out = self.feedforward(attn_out_norm)
+        ff_out_norm = self.norm2(ff_out)
+
+        return (ff_out_norm, edges)
 
 
 class GraphAttentionEncoder(nn.Module):
@@ -200,14 +219,14 @@ class GraphAttentionEncoder(nn.Module):
             for _ in range(n_layers)
         ))
 
-    def forward(self, x, mask=None):
+    def forward(self, x, mask=None, edges=None):
 
         assert mask is None, "TODO mask not yet supported!"
 
         # Batch multiply to get initial embeddings of nodes
         h = self.init_embed(x.view(-1, x.size(-1))).view(*x.size()[:2], -1) if self.init_embed is not None else x
 
-        h = self.layers(h)
+        h, _ = self.layers((h, edges))
 
         return (
             h,  # (batch_size, graph_size, embed_dim)

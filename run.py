@@ -78,7 +78,8 @@ def run(opts):
         checkpoint_encoder=opts.checkpoint_encoder,
         shrink_size=opts.shrink_size,
         num_depots=opts.num_depots,
-        num_agents=opts.num_agents
+        num_agents=opts.num_agents,
+        edge_type=opts.edge_type
     ).to(opts.device)
 
     # Multi-GPU

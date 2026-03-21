@@ -224,6 +224,8 @@ if __name__ == "__main__":
     parser.add_argument('--width', type=int, nargs='+',  help='Sizes of beam to use for beam search '
                         '(or number of samples for sampling), 0 to disable (default), -1 for infinite')
     parser.add_argument('--compress_mask', action='store_true', help='Compress mask into long')
+    parser.add_argument('--edge_type', type=str, default=None, help="Type of edge features to use, 'euclidean',"
+                        "'manhattan', 'chebyshev', 'cosine' or None (default)")
 
     # CPU / GPU
     parser.add_argument('--no_cuda', action='store_true', help='Disable CUDA')

@@ -1,4 +1,5 @@
 import torch
+import numpy as np
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 import math
@@ -54,12 +55,14 @@ class AttentionModel(nn.Module):
                  checkpoint_encoder=False,
                  shrink_size=None,
                  num_agents=2,
+                 edge_type=None,
                  **kwargs):
         super(AttentionModel, self).__init__()
 
         # Problem parameters
         self.num_agents = num_agents
         self.problem = problem
+        self.edge_type = edge_type
 
         # Dimensions
         self.embedding_dim = embedding_dim
@@ -122,9 +125,9 @@ class AttentionModel(nn.Module):
 
         # Encoder
         if self.checkpoint_encoder and self.training:  # Only checkpoint if we need gradients
-            embeddings, _ = checkpoint(self.embedder, self._init_embed(input))
+            embeddings, _ = checkpoint(self.embedder, self._init_embed(input), edges = self.get_edges(input))
         else:
-            embeddings, _ = self.embedder(self._init_embed(input))
+            embeddings, _ = self.embedder(self._init_embed(input), edges = self.get_edges(input))
 
         # Decode log_probs and paths
         _log_p, pi = self._inner(input, embeddings)
@@ -144,11 +147,31 @@ class AttentionModel(nn.Module):
             return cost, ll, pi
         return cost, ll
 
+    def get_edges(self, input):
+        end_depot = 'depot2' if 'depot2' in input else 'depot'
+        nodes = torch.cat((input['depot'][:, None, :], input['loc'], input[end_depot][:, None, :]), dim=1)
+        if self.edge_type == 'euclidean':
+            edges = torch.cdist(nodes, nodes)
+            edges = (edges - (np.sqrt(2)/2)) / (1/np.sqrt(6))
+        elif self.edge_type == 'manhattan':
+            edges = torch.cdist(nodes, nodes, p=1)
+            edges = edges/2
+        elif self.edge_type == None or self.edge_type == 'None':
+            edges = None
+        elif self.edge_type == 'chebyshev':
+            edges = torch.cdist(nodes, nodes, p=float('inf'))
+        elif self.edge_type == 'cosine':
+            normed_nodes = nodes / nodes.norm(dim=-1, keepdim=True)
+            edges = torch.bmm(normed_nodes, normed_nodes.transpose(1, 2))
+        else:
+            raise ValueError("Unknown edge type")
+        return edges
+    
     def beam_search(self, *args, **kwargs):
         return self.problem.beam_search(*args, **kwargs, model=self)
 
     def precompute_fixed(self, input):
-        embeddings, _ = self.embedder(self._init_embed(input))
+        embeddings, _ = self.embedder(self._init_embed(input), edges=self.get_edges(input))
         # Use a CachedLookup such that if we repeatedly index this object with the same index we only need to do
         # the lookup once... this is the case if all elements in the batch have maximum batch size
         return CachedLookup(self._precompute(embeddings))
@@ -291,7 +314,7 @@ class AttentionModel(nn.Module):
         return sample_many(
             lambda input: self._inner(*input),  # Need to unpack tuple into arguments
             lambda input, pi: self.problem.get_costs(input[0], pi),  # Don't need embeddings as input to get_costs
-            (input, self.embedder(self._init_embed(input))[0]),  # Pack input with embeddings (additional input)
+            (input, self.embedder(self._init_embed(input), edges=self.get_edges(input))[0]),  # Pack input with embeddings (additional input)
             batch_rep, iter_rep, self.num_agents
         )
 

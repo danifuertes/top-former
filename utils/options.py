@@ -55,6 +55,8 @@ def get_options(args=None):
     parser.add_argument('--n_encode_layers', type=int, default=3, help="Number of layers in the encoder/critic network")
     parser.add_argument('--tanh_clipping', type=float, default=10., help="Clip the parameters to within +- this value"
                         "using tanh. Set to 0 to not perform any clipping.")
+    parser.add_argument('--edge_type', type=str, default=None, help="Type of edge features to use, 'euclidean',"
+                        "'manhattan', 'chebyshev', 'cosine' or None (default)")
 
     # Training
     parser.add_argument('--num_workers', type=int, default=16, help="Number of parallel workers loading data batches")

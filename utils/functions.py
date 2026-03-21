@@ -125,7 +125,8 @@ def load_model(path, epoch=None, num_agents=2):
         tanh_clipping=args['tanh_clipping'],
         checkpoint_encoder=args.get('checkpoint_encoder', False),
         shrink_size=args.get('shrink_size', None),
-        num_agents=num_agents
+        num_agents=num_agents,
+        edge_type=args.get('edge_type', 'None')
     )
     # Overwrite model parameters by parameters to load
     load_data = torch_load_cpu(model_filename)

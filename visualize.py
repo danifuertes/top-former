@@ -32,6 +32,8 @@ def arguments(args=None):
                         "means that the start and end depot are the same. num_depots=2 means that they are different")
     parser.add_argument('--return2depot', type=str2bool, default=True, help="True for constraint of returning to depot")
     parser.add_argument('--max_length', type=float, default=2, help="Normalized time limit to solve the problem")
+    parser.add_argument('--edge_type', type=str, default=None, help="Type of edge features to use, 'euclidean',"
+                        "'manhattan', 'chebyshev', 'cosine' or None (default)")
 
     # CPU / GPU
     parser.add_argument('--use_cuda', type=str2bool, default=True, help="True to use CUDA")
