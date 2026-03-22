@@ -125,9 +125,9 @@ class AttentionModel(nn.Module):
 
         # Encoder
         if self.checkpoint_encoder and self.training:  # Only checkpoint if we need gradients
-            embeddings, _ = checkpoint(self.embedder, self._init_embed(input), edges = self.get_edges(input))
+            embeddings, _ = checkpoint(self.embedder, self._init_embed(input), edges = self.get_edges_nodes(input))
         else:
-            embeddings, _ = self.embedder(self._init_embed(input), edges = self.get_edges(input))
+            embeddings, _ = self.embedder(self._init_embed(input), edges = self.get_edges_nodes(input))
 
         # Decode log_probs and paths
         _log_p, pi = self._inner(input, embeddings)
@@ -145,24 +145,35 @@ class AttentionModel(nn.Module):
         # Output costs (cost), log likelihoods (ll), and maybe routes (pi)
         if return_pi:
             return cost, ll, pi
-        return cost, ll
+        return cost.unsqueeze(dim=2), ll
 
-    def get_edges(self, input):
+    def get_edges_nodes(self, input):
         end_depot = 'depot2' if 'depot2' in input else 'depot'
         nodes = torch.cat((input['depot'][:, None, :], input['loc'], input[end_depot][:, None, :]), dim=1)
+        return self.get_edges(nodes)
+    
+    def get_edges_agents(self, state):
+        agent_coords = torch.cat(state.cur_coord, dim=1)
+        node_coords = state.coords
+        return self.get_edges(agent_coords, node_coords)
+    
+    def get_edges(self, coords1, coords2=None):
+        if coords2 is None:
+            coords2 = coords1
         if self.edge_type == 'euclidean':
-            edges = torch.cdist(nodes, nodes)
+            edges = torch.cdist(coords1, coords2)
             edges = (edges - (np.sqrt(2)/2)) / (1/np.sqrt(6))
         elif self.edge_type == 'manhattan':
-            edges = torch.cdist(nodes, nodes, p=1)
+            edges = torch.cdist(coords1, coords2, p=1)
             edges = edges/2
         elif self.edge_type == None or self.edge_type == 'None':
             edges = None
         elif self.edge_type == 'chebyshev':
-            edges = torch.cdist(nodes, nodes, p=float('inf'))
+            edges = torch.cdist(coords1, coords2, p=float('inf'))
         elif self.edge_type == 'cosine':
-            normed_nodes = nodes / nodes.norm(dim=-1, keepdim=True)
-            edges = torch.bmm(normed_nodes, normed_nodes.transpose(1, 2))
+            normed_coords1 = coords1 / coords1.norm(dim=-1, keepdim=True)
+            normed_coords2 = coords2 / coords2.norm(dim=-1, keepdim=True)
+            edges = torch.bmm(normed_coords1, normed_coords2.transpose(1, 2))
         else:
             raise ValueError("Unknown edge type")
         return edges
@@ -171,7 +182,7 @@ class AttentionModel(nn.Module):
         return self.problem.beam_search(*args, **kwargs, model=self)
 
     def precompute_fixed(self, input):
-        embeddings, _ = self.embedder(self._init_embed(input), edges=self.get_edges(input))
+        embeddings, _ = self.embedder(self._init_embed(input), edges=self.get_edges_nodes(input))
         # Use a CachedLookup such that if we repeatedly index this object with the same index we only need to do
         # the lookup once... this is the case if all elements in the batch have maximum batch size
         return CachedLookup(self._precompute(embeddings))
@@ -314,7 +325,7 @@ class AttentionModel(nn.Module):
         return sample_many(
             lambda input: self._inner(*input),  # Need to unpack tuple into arguments
             lambda input, pi: self.problem.get_costs(input[0], pi),  # Don't need embeddings as input to get_costs
-            (input, self.embedder(self._init_embed(input), edges=self.get_edges(input))[0]),  # Pack input with embeddings (additional input)
+            (input, self.embedder(self._init_embed(input), edges=self.get_edges_nodes(input))[0]),  # Pack input with embeddings (additional input)
             batch_rep, iter_rep, self.num_agents
         )
 
@@ -394,7 +405,7 @@ class AttentionModel(nn.Module):
         mask = [state.get_mask(k) for k in range(self.num_agents)]
 
         # Compute logits (unnormalized log_p)
-        log_p, glimpse = self._one_to_many_logits(query, glimpse_K, glimpse_V, logit_K, mask)
+        log_p, glimpse = self._one_to_many_logits(query, glimpse_K, glimpse_V, logit_K, mask, state)
         if normalize:
             log_p = torch.log_softmax(log_p / self.temp, dim=-1)
         assert not torch.isnan(log_p).any()
@@ -429,8 +440,9 @@ class AttentionModel(nn.Module):
             -1
         )
 
-    def _one_to_many_logits(self, query, glimpse_K, glimpse_V, logit_K, mask):
+    def _one_to_many_logits(self, query, glimpse_K, glimpse_V, logit_K, mask, state):
         """Multi-Head Attention mechanism + Single-Head Attention mechanism."""
+        edges = self.get_edges_agents(state)
 
         # Dimensions
         batch_size, num_steps, _, embed_dim = query.size()
@@ -439,8 +451,11 @@ class AttentionModel(nn.Module):
         # Rearrange dimensions: (n_heads, batch_size, num_steps, num_agents, key_size)
         glimpse_Q = query.view(batch_size, num_steps, self.n_heads, self.num_agents, key_size).permute(2, 0, 1, 3, 4)
 
-        # Batch matrix multiplication to compute compatibilities (n_heads, batch_size, num_steps, graph_size)
-        compatibility = torch.matmul(glimpse_Q, glimpse_K.transpose(-2, -1)) / math.sqrt(glimpse_Q.size(-1))
+        # Batch matrix multiplication to compute compatibilities (n_heads, batch_size, num_steps, num_agents, graph_size)
+        if edges is not None:
+            compatibility = torch.matmul(glimpse_Q, glimpse_K.transpose(-2, -1)) / math.sqrt(glimpse_Q.size(-1)) + edges[None, :, None].repeat(self.n_heads, 1, num_steps, 1, 1)
+        else:
+            compatibility = torch.matmul(glimpse_Q, glimpse_K.transpose(-2, -1)) / math.sqrt(glimpse_Q.size(-1))
         if self.mask_inner:
             assert self.mask_logits, "Cannot mask inner without masking logits"
             for k in range(self.num_agents):
