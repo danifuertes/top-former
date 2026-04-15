@@ -165,6 +165,7 @@ def run(opts):
         baseline.epoch_callback(model, epoch_resume)
         print("Resuming after {}".format(epoch_resume))
         opts.epoch_start = epoch_resume + 1
+        opts.initial_epoch = epoch_resume + 1
 
     # Evaluate validation data
     if opts.eval_only:
@@ -172,7 +173,8 @@ def run(opts):
 
     # Train
     else:
-        for epoch in range(opts.initial_epoch, opts.initial_epoch + opts.epochs):
+        # for epoch in range(opts.initial_epoch, opts.initial_epoch + opts.epochs):
+        for epoch in range(opts.initial_epoch, opts.epochs):
             train_epoch(
                 model,
                 optimizer,

@@ -152,11 +152,11 @@ class AttentionModel(nn.Module):
         nodes = torch.cat((input['depot'][:, None, :], input['loc'], input[end_depot][:, None, :]), dim=1)
         if self.edge_type == 'euclidean':
             edges = torch.cdist(nodes, nodes)
-            edges = (edges - (np.sqrt(2)/2)) / (1/np.sqrt(6))
+            # edges = (edges - (np.sqrt(2)/2)) / (1/np.sqrt(6))
         elif self.edge_type == 'manhattan':
             edges = torch.cdist(nodes, nodes, p=1)
             edges = edges/2
-        elif self.edge_type == None or self.edge_type == 'None':
+        elif self.edge_type == None or self.edge_type == 'none':
             edges = None
         elif self.edge_type == 'chebyshev':
             edges = torch.cdist(nodes, nodes, p=float('inf'))
@@ -164,7 +164,7 @@ class AttentionModel(nn.Module):
             normed_nodes = nodes / nodes.norm(dim=-1, keepdim=True)
             edges = torch.bmm(normed_nodes, normed_nodes.transpose(1, 2))
         else:
-            raise ValueError("Unknown edge type")
+            raise ValueError(f"Unknown edge type: {self.edge_type}")
         return edges
     
     def beam_search(self, *args, **kwargs):
