@@ -7,7 +7,7 @@ from matplotlib import pyplot as plt
 from utils.data_utils import set_seed, str2bool, assign_colors
 from nets.attention_model import AttentionModel
 from nets.pointer_network import PointerNetwork
-from utils.functions import load_problem
+from utils.functions import load_problem, augment_xy_data_by_8_fold
 from utils import load_model
 from nets.gpn import GPN
 
@@ -32,6 +32,10 @@ def arguments(args=None):
                         "means that the start and end depot are the same. num_depots=2 means that they are different")
     parser.add_argument('--return2depot', type=str2bool, default=True, help="True for constraint of returning to depot")
     parser.add_argument('--max_length', type=float, default=2, help="Normalized time limit to solve the problem")
+    parser.add_argument('--pomo_size', type=int, default=None,
+                        help="Override pomo_size for evaluation (default: use the value the model was trained with)")
+    parser.add_argument('--augment_8fold', action='store_true',
+                        help="Apply 8-fold coordinate augmentation at eval time (independent of training setting)")
 
     # CPU / GPU
     parser.add_argument('--use_cuda', type=str2bool, default=True, help="True to use CUDA")
@@ -253,6 +257,8 @@ def main(opts):
         model.set_decode_type('greedy')
         model.num_depots = opts.num_depots
         model.num_agents = opts.num_agents
+        if opts.pomo_size is not None:
+            model.pomo_size = opts.pomo_size
         model.eval()  # Put in evaluation mode to not track gradients
         model.to(device)
         if isinstance(model, AttentionModel):
@@ -266,7 +272,18 @@ def main(opts):
         # Calculate tour
         for k, v in inputs.items():
             inputs[k] = v.unsqueeze(0).to(device)
-        _, _, tours = model(inputs, return_pi=True)
+        model_input = augment_xy_data_by_8_fold(inputs) if opts.augment_8fold else inputs
+        costs, _, tours = model(model_input, return_pi=True)
+
+        # POMO: keep only the best-lane (min-cost) tour per (augmented) instance. `inputs` used
+        # below for plotting is left untouched (original coordinates), which is fine since node
+        # indices in `tours` are unaffected by the coordinate augmentation used to produce them.
+        if costs.dim() == 2:
+            costs, best_pomo_idx = costs.min(dim=1)
+            tours = tours[torch.arange(tours.size(0)), best_pomo_idx]
+        if opts.augment_8fold:
+            best_aug_idx = costs.argmin()
+            tours = tours[best_aug_idx:best_aug_idx + 1]
 
         # Torch tensors to numpy
         tours = tours.cpu().detach().numpy().squeeze()
