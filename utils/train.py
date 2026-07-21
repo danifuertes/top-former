@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader
 from nets.attention_model import set_decode_type
 from utils.log_utils import log_values
 from utils import move_to
+from utils.functions import augment_xy_data_by_8_fold
 
 
 def get_inner_model(model):
@@ -34,6 +35,8 @@ def rollout(model, dataset, opts):
     def eval_model_bat(bat):
         with torch.no_grad():
             cost, _ = model(move_to(bat, opts.device))
+        if cost.dim() == 2:  # pomo engaged: report best (min-cost) lane per instance
+            cost = cost.min(dim=1)[0]
         return cost.data.cpu()
 
     return torch.cat([
@@ -140,6 +143,8 @@ def train_batch(
 ):
     x, bl_val = baseline.unwrap_batch(batch)
     x = move_to(x, opts.device)
+    if opts.augment_8fold:
+        x = augment_xy_data_by_8_fold(x)
     bl_val = move_to(bl_val, opts.device) if bl_val is not None else None
 
     # Evaluate model, get costs and log probabilities

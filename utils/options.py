@@ -33,6 +33,12 @@ def get_options(args=None):
     parser.add_argument('--num_agents', type=int, default=1, help="Number of agents")
     parser.add_argument('--num_depots', type=int, default=1, help="Number of depots. Options are 1 or 2. num_depots=1"
                         "means that the start and end depot are the same. num_depots=2 means that they are different")
+    parser.add_argument('--pomo_size', type=int, default=1, help="Number of POMO multi-start lanes per instance; "
+                        "lane i forces agent 0's first move to customer i. Default 1 disables POMO (reproduces "
+                        "current behavior exactly).")
+    parser.add_argument('--augment_8fold', type=str2bool, default=False, help="Apply 8-fold dihedral coordinate "
+                        "augmentation per batch (distance-preserving; does not affect prize, which is precomputed "
+                        "from raw coordinates).")
 
     # Data
     parser.add_argument('--max_length', type=float, default=2, help="Normalized time limit to solve the problem")
@@ -75,7 +81,7 @@ def get_options(args=None):
 
     # Baseline
     parser.add_argument('--baseline', default=None,
-                        help="Baseline to use: 'rollout', 'critic' or 'exponential'. Defaults to no baseline.")
+                        help="Baseline to use: 'rollout', 'critic', 'exponential' or 'pomo'. Defaults to no baseline.")
     parser.add_argument('--bl_alpha', type=float, default=0.05,
                         help="Significance in the t-test for updating rollout baseline")
     parser.add_argument('--bl_warmup_epochs', type=int, default=None,
@@ -118,6 +124,15 @@ def get_options(args=None):
     assert opts.epoch_size % opts.batch_size == 0, "Epoch size must be integer multiple of batch size!"
     assert opts.num_agents > 0, "num_agents must be greater than 0"
     assert opts.num_depots > 0, "num_depots must be greater than 0"
+    assert opts.pomo_size >= 1, "pomo_size must be >= 1"
+    assert opts.pomo_size <= opts.graph_size, \
+        "pomo_size cannot exceed graph_size: each lane forces a distinct customer as agent 0's first move"
+    if opts.baseline == 'pomo':
+        assert opts.pomo_size > 1, "--baseline pomo requires --pomo_size > 1"
+    if opts.augment_8fold:
+        assert opts.baseline in (None, 'pomo', 'exponential'), \
+            "--augment_8fold changes the effective batch size, which is incompatible with " \
+            "'rollout'/'critic' baselines that precompute a baseline value per (un-augmented) instance"
     assert opts.problem == 'top', "Only the top problem is supported"
     set_seed(opts.seed)
     return opts

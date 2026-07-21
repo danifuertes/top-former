@@ -7,7 +7,8 @@ import pprint as pp
 import torch.optim as optim
 from tensorboard_logger import Logger as TbLogger  # pip install protobuf==3.20.*
 
-from utils.reinforce_baselines import NoBaseline, ExponentialBaseline, CriticBaseline, RolloutBaseline, WarmupBaseline
+from utils.reinforce_baselines import NoBaseline, ExponentialBaseline, CriticBaseline, RolloutBaseline, \
+    WarmupBaseline, PomoBaseline
 from nets.pointer_network import PointerNetwork, CriticNetworkLSTM
 from utils.train import train_epoch, validate, get_inner_model
 from nets.attention_model import AttentionModel
@@ -78,7 +79,8 @@ def run(opts):
         checkpoint_encoder=opts.checkpoint_encoder,
         shrink_size=opts.shrink_size,
         num_depots=opts.num_depots,
-        num_agents=opts.num_agents
+        num_agents=opts.num_agents,
+        pomo_size=opts.pomo_size
     ).to(opts.device)
 
     # Multi-GPU
@@ -116,6 +118,9 @@ def run(opts):
         )
     elif opts.baseline == 'rollout':
         baseline = RolloutBaseline(model, problem, opts)
+    elif opts.baseline == 'pomo':
+        assert opts.pomo_size > 1, "PomoBaseline requires --pomo_size > 1"
+        baseline = PomoBaseline()
     else:
         assert opts.baseline is None, "Unknown baseline: {}".format(opts.baseline)
         baseline = NoBaseline()

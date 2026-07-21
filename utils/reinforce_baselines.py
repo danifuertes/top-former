@@ -111,6 +111,16 @@ class ExponentialBaseline(Baseline):
         self.v = state_dict['v']
 
 
+class PomoBaseline(Baseline):
+    """Shared in-batch mean-over-pomo baseline (no critic network, no periodic rollout re-evaluation).
+    Requires cost of shape (batch, pomo), i.e. the model must be constructed with pomo_size > 1."""
+
+    def eval(self, x, c):
+        assert c.dim() == 2, "PomoBaseline requires --pomo_size > 1 (cost must be (batch, pomo))"
+        bl_val = c.detach().mean(dim=1, keepdim=True)  # (batch, 1), broadcasts against (batch, pomo)
+        return bl_val, 0  # No baseline network, no baseline loss
+
+
 class CriticBaseline(Baseline):
 
     def __init__(self, critic):

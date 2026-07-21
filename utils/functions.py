@@ -125,7 +125,8 @@ def load_model(path, epoch=None, num_agents=2):
         tanh_clipping=args['tanh_clipping'],
         checkpoint_encoder=args.get('checkpoint_encoder', False),
         shrink_size=args.get('shrink_size', None),
-        num_agents=num_agents
+        num_agents=num_agents,
+        pomo_size=args.get('pomo_size', 1)
     )
     # Overwrite model parameters by parameters to load
     load_data = torch_load_cpu(model_filename)
@@ -181,6 +182,47 @@ def do_batch_rep(v, n):
         return tuple(do_batch_rep(v_, n) for v_ in v)
 
     return v[None, ...].expand(n, *v.size()).contiguous().view(-1, *v.size()[1:])
+
+
+def augment_xy_data_by_8_fold(batch):
+    """
+    Applies the 8 symmetries of the square (dihedral group D4) to a TOP instance batch dict.
+    Transforms 'depot', 'loc' and (if present) 'depot2' TOGETHER as one spatial tensor so the
+    same transform index is applied to every point in an instance, preserving pairwise distances
+    (tour length / max_length feasibility are invariant). 'prize' and 'max_length' are only ever
+    repeated (never recomputed from transformed coordinates), since e.g. the 'dist' prize
+    distribution depends on RAW distance-to-depot computed at generation time.
+    :param batch: dict with 'loc' (B, n_loc, 2), 'depot' (B, 2), optionally 'depot2' (B, 2),
+                  'prize' (B, n_loc), 'max_length' (B,)
+    :return: dict with all fields' batch dim multiplied by 8, in aug-major order
+             (i.e. [aug0 x B, aug1 x B, ..., aug7 x B])
+    """
+
+    def make_8(xy):
+        x, y = xy[..., 0:1], xy[..., 1:2]
+        variants = [
+            torch.cat((x, y), -1), torch.cat((1 - x, y), -1),
+            torch.cat((x, 1 - y), -1), torch.cat((1 - x, 1 - y), -1),
+            torch.cat((y, x), -1), torch.cat((1 - y, x), -1),
+            torch.cat((y, 1 - x), -1), torch.cat((1 - y, 1 - x), -1),
+        ]
+        return torch.cat(variants, dim=0)
+
+    out = dict(batch)
+    n_loc = batch['loc'].size(1)
+    spatial = torch.cat(
+        [batch['depot'][:, None, :], batch['loc']] +
+        ([batch['depot2'][:, None, :]] if 'depot2' in batch else []),
+        dim=1
+    )
+    spatial_aug = make_8(spatial)
+    out['depot'] = spatial_aug[:, 0, :]
+    out['loc'] = spatial_aug[:, 1:1 + n_loc, :]
+    if 'depot2' in batch:
+        out['depot2'] = spatial_aug[:, 1 + n_loc, :]
+    out['prize'] = do_batch_rep(batch['prize'], 8)
+    out['max_length'] = do_batch_rep(batch['max_length'], 8)
+    return out
 
 
 def sample_many(inner_func, get_cost_func, input, batch_rep=1, iter_rep=1, num_agents=1):

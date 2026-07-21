@@ -8,7 +8,7 @@ from utils.tensor_functions import compute_in_batches
 from nets.graph_encoder import GraphAttentionEncoder
 from torch.nn import DataParallel
 from utils.beam_search import CachedLookup
-from utils.functions import sample_many, adapt_top
+from utils.functions import sample_many, adapt_top, do_batch_rep
 
 
 def set_decode_type(model, decode_type):
@@ -54,11 +54,13 @@ class AttentionModel(nn.Module):
                  checkpoint_encoder=False,
                  shrink_size=None,
                  num_agents=2,
+                 pomo_size=1,
                  **kwargs):
         super(AttentionModel, self).__init__()
 
         # Problem parameters
         self.num_agents = num_agents
+        self.pomo_size = pomo_size
         self.problem = problem
 
         # Dimensions
@@ -120,29 +122,68 @@ class AttentionModel(nn.Module):
         :return:
         """
 
-        # Encoder
-        if self.checkpoint_encoder and self.training:  # Only checkpoint if we need gradients
+        if self.pomo_size <= 1:
+            # Encoder
+            if self.checkpoint_encoder and self.training:  # Only checkpoint if we need gradients
+                embeddings, _ = checkpoint(self.embedder, self._init_embed(input))
+            else:
+                embeddings, _ = self.embedder(self._init_embed(input))
+
+            # Decode log_probs and paths
+            _log_p, pi, _ = self._inner(input, embeddings)
+
+            # Get costs
+            cost, mask = self.problem.get_costs(input, pi)
+
+            # Log likelihood is calculated within the model since returning it per action does not work well with
+            # DataParallel since sequences can be of different lengths
+            ll = self._calc_log_likelihood(_log_p, pi, mask)
+
+            # Adapt for TOP
+            ll, pi, cost = adapt_top(ll, pi, cost=cost)
+
+            # Output costs (cost), log likelihoods (ll), and maybe routes (pi)
+            if return_pi:
+                return cost, ll, pi
+            return cost, ll
+
+        # POMO path: exploit graph symmetry via multi-start decoding.
+        # Encode once on the un-expanded batch, then fold the pomo dimension into the batch
+        # dimension (pomo-major: flat row r -> lane p = r // batch_size, instance b = r % batch_size).
+        batch_size = input['loc'].size(0)
+        P = self.pomo_size
+
+        if self.checkpoint_encoder and self.training:
             embeddings, _ = checkpoint(self.embedder, self._init_embed(input))
         else:
             embeddings, _ = self.embedder(self._init_embed(input))
 
-        # Decode log_probs and paths
-        _log_p, pi = self._inner(input, embeddings)
+        expanded_input = do_batch_rep(input, P)
+        expanded_embeddings = embeddings[None, ...].expand(P, *embeddings.shape).reshape(
+            P * batch_size, *embeddings.shape[1:])
 
-        # Get costs
-        cost, mask = self.problem.get_costs(input, pi)
+        forced_first_move = self._make_forced_first_move(batch_size, P, embeddings.device)
+        _log_p, pi, forced_mask = self._inner(expanded_input, expanded_embeddings,
+                                              forced_first_move=forced_first_move)
 
-        # Log likelihood is calculated within the model since returning it per action does not work well with
-        # DataParallel since sequences can be of different lengths
-        ll = self._calc_log_likelihood(_log_p, pi, mask)
-
-        # Adapt for TOP
+        cost, mask = self.problem.get_costs(expanded_input, pi)
+        ll = self._calc_log_likelihood(_log_p, pi, mask, forced_mask=forced_mask)
         ll, pi, cost = adapt_top(ll, pi, cost=cost)
 
-        # Output costs (cost), log likelihoods (ll), and maybe routes (pi)
+        # Un-fold the pomo axis: (P*batch_size,) -> (batch_size, P)
+        cost = cost.view(P, batch_size).t()
+        ll = ll.view(P, batch_size).t()
+
         if return_pi:
+            pi = pi.view(P, batch_size, *pi.shape[1:]).transpose(0, 1)
             return cost, ll, pi
         return cost, ll
+
+    def _make_forced_first_move(self, batch_size, P, device):
+        """Lane p forces agent 0's first move to customer index p+1 (1..n_loc), exploiting the
+        symmetry that any customer is a valid choice for agent 0's first stop."""
+        lane = torch.arange(P, device=device)[:, None].expand(P, batch_size).reshape(-1)
+        return lane + 1
 
     def beam_search(self, *args, **kwargs):
         return self.problem.beam_search(*args, **kwargs, model=self)
@@ -182,13 +223,21 @@ class AttentionModel(nn.Module):
 
         return flat_parent[feas_ind], flat_action[feas_ind], flat_score[feas_ind]
 
-    def _calc_log_likelihood(self, _log_p, a, mask):
+    def _calc_log_likelihood(self, _log_p, a, mask, forced_mask=None):
         """Caculate log likelihood for loss function."""
 
         # Get log_p corresponding to selected actions of each agent
         log_p = tuple()
         for k in range(self.num_agents):
-            log_p = log_p + (_log_p[:, :, k].gather(2, a[:, :, k].unsqueeze(-1)), )
+            lp = _log_p[:, :, k].gather(2, a[:, :, k].unsqueeze(-1))
+
+            # POMO: forced first move (agent 0, step 0) has probability 1, so its log-prob
+            # must not contribute to the gradient (mirrors POMO's deterministic first action)
+            if k == 0 and forced_mask is not None:
+                lp = lp.clone()
+                lp[forced_mask, 0, :] = 0
+
+            log_p = log_p + (lp, )
 
             # Optional: mask out actions irrelevant to objective so they do not get reinforced
             if mask is not None:
@@ -214,7 +263,7 @@ class AttentionModel(nn.Module):
         )
         return torch.cat(embeddings, 1)
 
-    def _inner(self, input, embeddings):
+    def _inner(self, input, embeddings, forced_first_move=None):
         """Make predictions."""
 
         # Initialize output probabilities and chosen indexes
@@ -228,6 +277,10 @@ class AttentionModel(nn.Module):
 
         # Batch dimension
         batch_size, graph_size, _ = state.coords.size()
+
+        # POMO: tracks, per row, whether the forced first move (agent 0, step 0) was actually
+        # feasible and used (None/unused unless forced_first_move is given)
+        forced_mask = None
 
         # Perform decoding steps
         i = 0
@@ -251,7 +304,13 @@ class AttentionModel(nn.Module):
             # Select the indices of the next nodes in the sequences, result (batch_size) long
             selected, log_p_aux = tuple(), log_p.clone()
             for k in range(self.num_agents):
-                agent_selection = self._select_node(log_p_aux.exp()[:, 0, k, :], mask[k][:, 0, :])
+                if k == 0 and i == 0 and forced_first_move is not None:
+                    sampled_selection = self._select_node(log_p_aux.exp()[:, 0, k, :], mask[k][:, 0, :])
+                    infeasible = mask[k][:, 0, :].gather(1, forced_first_move[:, None]).squeeze(1).bool()
+                    agent_selection = torch.where(infeasible, sampled_selection, forced_first_move)
+                    forced_mask = ~infeasible
+                else:
+                    agent_selection = self._select_node(log_p_aux.exp()[:, 0, k, :], mask[k][:, 0, :])
                 if k < self.num_agents - 1:
                     aux = log_p_aux[..., -1].clone()
                     log_p_aux[:, 0, k + 1:][[b for b in range(batch_size)], :, agent_selection] = -math.inf
@@ -279,7 +338,7 @@ class AttentionModel(nn.Module):
             i += 1
 
         # Collected lists, return Tensor
-        return torch.stack(outputs, 1), torch.stack(sequences, 1)
+        return torch.stack(outputs, 1), torch.stack(sequences, 1), forced_mask
 
     def sample_many(self, input, batch_rep=1, iter_rep=1):
         """
@@ -289,7 +348,7 @@ class AttentionModel(nn.Module):
         # Bit ugly but we need to pass the embeddings as well.
         # Making a tuple will not work with the problem.get_cost function
         return sample_many(
-            lambda input: self._inner(*input),  # Need to unpack tuple into arguments
+            lambda input: self._inner(*input)[:2],  # Need to unpack tuple into arguments; discard forced_mask
             lambda input, pi: self.problem.get_costs(input[0], pi),  # Don't need embeddings as input to get_costs
             (input, self.embedder(self._init_embed(input))[0]),  # Pack input with embeddings (additional input)
             batch_rep, iter_rep, self.num_agents

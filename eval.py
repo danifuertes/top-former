@@ -10,7 +10,7 @@ from utils.data_utils import save_dataset, set_seed
 from torch.utils.data import DataLoader
 import time
 from datetime import timedelta
-from utils.functions import parse_softmax_temperature
+from utils.functions import parse_softmax_temperature, augment_xy_data_by_8_fold
 mp = torch.multiprocessing.get_context('spawn')
 
 
@@ -123,6 +123,8 @@ def _eval_dataset(model, dataset, width, softmax_temp, opts, device):
         temp=softmax_temp)
     model.num_agents = opts.num_agents
     model.num_depots = opts.num_depots
+    if opts.pomo_size is not None:
+        model.pomo_size = opts.pomo_size
     end_ids = dataset[0]['loc'].shape[0] + 1
 
     dataloader = DataLoader(dataset, batch_size=opts.eval_batch_size)
@@ -133,7 +135,30 @@ def _eval_dataset(model, dataset, width, softmax_temp, opts, device):
 
         start = time.time()
         with torch.no_grad():
-            if opts.decode_strategy in ('sample', 'greedy'):
+            if getattr(model, 'pomo_size', 1) > 1 or opts.augment_8fold:
+                assert opts.decode_strategy == 'greedy', "pomo/augmentation eval only supports greedy decoding"
+                assert width == 0, "Do not set width when using pomo/augmentation eval"
+                actual_batch_size = batch['loc'].size(0)
+                eval_input = augment_xy_data_by_8_fold(batch) if opts.augment_8fold else batch
+                costs, _, sequences = model(eval_input, return_pi=True)
+                # costs: (aug_batch, pomo) if pomo engaged, else (aug_batch,)
+                # sequences: (..., flat) where flat = num_agents * seq_len, agent-major (via adapt_top)
+                if costs.dim() == 2:
+                    costs, best_pomo_idx = costs.min(dim=1)
+                    sequences = sequences[torch.arange(sequences.size(0)), best_pomo_idx]
+                if opts.augment_8fold:
+                    # aug-major layout (do_batch_rep convention): row r -> aug copy r // batch, instance r % batch
+                    costs = costs.view(8, actual_batch_size)
+                    sequences = sequences.view(8, actual_batch_size, sequences.size(-1))
+                    costs, best_aug_idx = costs.min(dim=0)
+                    sequences = sequences[best_aug_idx, torch.arange(actual_batch_size)]
+                # Un-flatten adapt_top's agent-major (batch, num_agents*seq_len) layout back to
+                # (batch, seq_len, num_agents), matching the shape sample_many/beam_search produce
+                seq_len = sequences.size(-1) // opts.num_agents
+                sequences = sequences.reshape(-1, opts.num_agents, seq_len).transpose(1, 2)
+                batch_size = actual_batch_size
+                ids = torch.arange(batch_size, dtype=torch.int64, device=costs.device)
+            elif opts.decode_strategy in ('sample', 'greedy'):
                 if opts.decode_strategy == 'greedy':
                     assert width == 0, "Do not set width when using greedy"
                     assert opts.eval_batch_size <= opts.max_calc_batch_size, \
@@ -200,6 +225,10 @@ if __name__ == "__main__":
     parser.add_argument('--num_agents', type=int, default=2, help="Number of agents")
     parser.add_argument('--num_depots', type=int, default=1, help="Number of depots. Options are 1 or 2. num_depots=1"
                         "means that the start and end depot are the same. num_depots=2 means that they are different")
+    parser.add_argument('--pomo_size', type=int, default=None,
+                        help="Override pomo_size for evaluation (default: use the value the model was trained with)")
+    parser.add_argument('--augment_8fold', action='store_true',
+                        help="Apply 8-fold coordinate augmentation at eval time (independent of training setting)")
     parser.add_argument("datasets", nargs='+', help="Filename of the dataset(s) to evaluate")
     parser.add_argument('--offset', type=int, default=0,
                         help='Offset where to start in dataset (default 0)')
