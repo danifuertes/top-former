@@ -92,6 +92,9 @@ python -m problems.op.eval_baselines -h
 python visualize.py -h
 ```
 
+For POMO-style multi-start training (`--pomo_size`) and 8-fold coordinate augmentation
+(`--augment_8fold`), see [`POMO.md`](POMO.md).
+
 ## Acknowledgements
 This repository is an adaptation of
 [wouterkool/attention-learn-to-route](https://github.com/wouterkool/attention-learn-to-route) for the TOP. The baseline
